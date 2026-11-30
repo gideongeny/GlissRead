@@ -1,0 +1,24 @@
+default_install_hook_types: ["pre-push"]
+repos:
+  - repo: local
+    hooks:
+      - id: unit-tests
+        name: Unit tests testPlayDebugUnitTest
+        entry: ./gradlew testPlayDebugUnitTest --console=plain --daemon
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
+        files: '^(app/|gradle/|gradlew$|gradlew\.bat$|.*\.gradle\.kts$|gradle\.properties$)'
+      - id: lint
+        name: Android Lint lintPlayDebug
+        entry: ./gradlew lintPlayDebug --console=plain --daemon
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
+        files: '^(app/|gradle/|gradlew$|gradlew\.bat$|.*\.gradle\.kts$|gradle\.properties$)'
+      # - id: assemble-release
+      #   name: Release build (assembleFossRelease)
+      #   entry: ./gradlew assembleFossRelease --console=plain --daemon
+      #   language: system
+      #   pass_filenames: false
+      #   stages: [pre-push]

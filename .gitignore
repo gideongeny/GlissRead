@@ -1,0 +1,29 @@
+/tmp/
+*.iml
+.gradle/
+.kotlin/
+.idea/
+local.properties
+.DS_Store
+build/
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+*.hprof
+keystore.properties
+*.jks
+*.keystore
+*.p12
+
+# Personal Copilot CLI instructions.
+.github/instructions/liseur-local.instructions.md
+
+# fastlane writes these next to the configuration it is given.
+fastlane/report.xml
+fastlane/README.md
+fastlane/Preview.html
+fastlane/play-service-account.json
+/AGENTS.override.md
+*.log

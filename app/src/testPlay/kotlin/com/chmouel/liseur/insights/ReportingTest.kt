@@ -1,0 +1,243 @@
+package com.chmouel.liseur.insights
+
+import android.app.Application
+import androidx.test.core.app.ApplicationProvider
+import java.io.File
+import java.net.InetAddress
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.runBlocking
+import mockwebserver3.MockResponse
+import mockwebserver3.MockWebServer
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@Config(sdk = [35], application = Application::class)
+@RunWith(RobolectricTestRunner::class)
+class ReportingTest {
+    private val context get() = ApplicationProvider.getApplicationContext<Application>()
+
+    @Before fun clear() {
+        context.noBackupFilesDir.deleteRecursively()
+        context.noBackupFilesDir.mkdirs()
+    }
+
+    @Test fun newInstallDefaultsOnAndPersistsIdentity() {
+        val first = ReportingPreference(context.noBackupFilesDir).read()
+        assertTrue(first.enabled)
+        assertEquals(first, ReportingPreference(context.noBackupFilesDir).read())
+    }
+
+    @Test fun optOutSurvivesRestartAndDiscardsQueue() = runBlocking {
+        val reports = PlayUsageReporting(context, token = "")
+        val original = ReportingPreference(context.noBackupFilesDir).read()
+        File(context.noBackupFilesDir, "usage-reporting-queue/pending").apply {
+            parentFile!!.mkdirs()
+            writeText("private fixture")
+        }
+        reports.setEnabled(false)
+        assertFalse(File(context.noBackupFilesDir, "usage-reporting-queue").exists())
+        val restarted = PlayUsageReporting(context, token = "")
+        assertFalse(restarted.enabled.value)
+        restarted.capture(UsageEvent.BOOK_OPENED)
+        restarted.setEnabled(true)
+        assertNotEquals(original.installation, ReportingPreference(context.noBackupFilesDir).read().installation)
+    }
+
+    @Test fun captureDoesNotWaitForOptOut() {
+        val reports = PlayUsageReporting(context, token = "phc_test", host = "http://127.0.0.1:9/")
+        val held = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val stopping = Thread {
+            synchronized(reports) {
+                held.countDown()
+                release.await()
+            }
+        }.apply { start() }
+        try {
+            held.await()
+            val captured = Thread { reports.capture(UsageEvent.BOOK_OPENED) }.apply { start() }
+            captured.join(2_000)
+            assertFalse(captured.isAlive)
+        } finally {
+            release.countDown()
+            stopping.join()
+            reports.stop()
+        }
+    }
+
+    @Test fun crashIsSavedWithoutItsMessageBeforeBeingHandedOnOnce() {
+        val server = MockWebServer()
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        val before = Thread.getDefaultUncaughtExceptionHandler()
+        val queue = File(context.noBackupFilesDir, "usage-reporting-queue")
+        val handed = mutableListOf<Throwable>()
+        var savedWhenHanded = ""
+        Thread.setDefaultUncaughtExceptionHandler { _, error ->
+            handed += error
+            savedWhenHanded = queue.walk().filter { it.isFile }.joinToString { it.readText() }
+        }
+        val reports = PlayUsageReporting(context, token = "phc_test", host = server.url("/").toString())
+        try {
+            reports.setScreen("Library")
+            server.enqueue(MockResponse.Builder().headersDelay(10, TimeUnit.SECONDS).body("{}").build())
+            reports.capture(UsageEvent.BOOK_OPENED)
+            reports.flush()
+            assertNotNull(server.takeRequest(10, TimeUnit.SECONDS))
+            val crash = IllegalStateException("private book title")
+            Thread.getDefaultUncaughtExceptionHandler()!!.uncaughtException(Thread.currentThread(), crash)
+            assertEquals(listOf<Throwable>(crash), handed)
+            assertTrue(savedWhenHanded.contains("IllegalStateException"))
+            assertTrue(savedWhenHanded.contains("\"screen\":\"Library\""))
+            assertTrue(savedWhenHanded.contains("heap_used_mb"))
+            assertTrue(savedWhenHanded.contains("heap_max_mb"))
+            assertFalse(savedWhenHanded.contains("private book title"))
+        } finally {
+            reports.stop()
+            Thread.setDefaultUncaughtExceptionHandler(before)
+            server.close()
+        }
+    }
+
+    @Test fun corruptPreferenceFailsClosed() {
+        File(context.noBackupFilesDir, "usage-reporting").writeText("bad")
+        assertFalse(ReportingPreference(context.noBackupFilesDir).read().enabled)
+    }
+
+    @Test fun disabledStartupDoesNotInstallCrashHandler() {
+        val preference = ReportingPreference(context.noBackupFilesDir)
+        preference.write(preference.read().copy(enabled = false))
+        val before = Thread.getDefaultUncaughtExceptionHandler()
+        PlayUsageReporting(context, token = "phc_test")
+        assertSame(before, Thread.getDefaultUncaughtExceptionHandler())
+    }
+
+    @Test fun unknownEventsAreDroppedAndAllowedEventsContainOnlyFixedFields() {
+        assertNull(ReportingPayload.properties("private book title", "1"))
+        UsageEvent.entries.forEach { event ->
+            assertEquals(setOf("app_version", "feature", "\$process_person_profile"),
+                ReportingPayload.properties(event.wireName, "1")!!.keys)
+        }
+    }
+
+    @Test fun realClientSendsOnlyFixedFieldsAndForgetsEverythingOnOptOut() = runBlocking {
+        val server = MockWebServer()
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        try {
+            val host = server.url("/").toString()
+            val reports = PlayUsageReporting(context, token = "phc_test", host = host)
+            val first = ReportingPreference(context.noBackupFilesDir).read().installation
+            server.enqueue(MockResponse(code = 200, body = "{}"))
+            reports.capture(UsageEvent.BOOK_OPENED)
+            reports.flush()
+            val sent = JSONObject(server.takeRequest(10, TimeUnit.SECONDS)!!.body!!.utf8())
+            val event = sent.getJSONArray("batch").getJSONObject(0)
+            assertEquals("book_opened", event.getString("event"))
+            assertEquals(first, event.getString("distinct_id"))
+            assertEquals(setOf("app_version", "feature", "\$process_person_profile"),
+                event.getJSONObject("properties").keys().asSequence().toSet())
+
+            // Unreachable: the event stays queued on disk until reporting is turned off.
+            server.enqueue(MockResponse(code = 503))
+            reports.capture(UsageEvent.COMPANION_OPENED)
+            reports.flush()
+            server.takeRequest(10, TimeUnit.SECONDS)
+            val queue = File(context.noBackupFilesDir, "usage-reporting-queue")
+            val straggler = File(context.cacheDir, "straggler").apply { deleteRecursively() }
+            queue.copyRecursively(straggler)
+            reports.setEnabled(false)
+            assertFalse(queue.exists())
+            // A queue write that outlived the opt-out lands after the deletion.
+            straggler.copyRecursively(queue)
+
+            reports.setEnabled(true)
+            val second = ReportingPreference(context.noBackupFilesDir).read().installation
+            assertNotEquals(first, second)
+            server.enqueue(MockResponse(code = 200, body = "{}"))
+            reports.capture(UsageEvent.READ_ALOUD_STARTED)
+            reports.flush()
+            val resent = JSONObject(server.takeRequest(10, TimeUnit.SECONDS)!!.body!!.utf8()).getJSONArray("batch")
+            assertEquals(1, resent.length())
+            assertEquals("read_aloud_started", resent.getJSONObject(0).getString("event"))
+            assertEquals(second, resent.getJSONObject(0).getString("distinct_id"))
+            reports.setEnabled(false)
+            reports.capture(UsageEvent.BOOK_OPENED)
+            reports.flush()
+            assertNull(server.takeRequest(1, TimeUnit.SECONDS))
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test fun vocabularyEventsSendOnlyFixedPropertiesAndRespectOptOut() = runBlocking {
+        val server = MockWebServer()
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        val reports = PlayUsageReporting(context, token = "phc_test", host = server.url("/").toString())
+        val events = listOf(
+            UsageEvent.VOCABULARY_OPENED,
+            UsageEvent.VOCABULARY_WORD_SAVED,
+            UsageEvent.VOCABULARY_REVIEWED,
+            UsageEvent.VOCABULARY_REVIEW_UNDONE,
+        )
+        try {
+            repeat(events.size) { server.enqueue(MockResponse(code = 200, body = "{}")) }
+            events.forEach(reports::capture)
+            val expected = events.map { it.wireName }.toSet()
+            val received = mutableSetOf<String>()
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            while (received != expected && System.nanoTime() < deadline) {
+                reports.flush()
+                val request = server.takeRequest(250, TimeUnit.MILLISECONDS) ?: continue
+                val batch = JSONObject(request.body!!.utf8()).getJSONArray("batch")
+                for (index in 0 until batch.length()) {
+                    val sent = batch.getJSONObject(index)
+                    val name = sent.getString("event")
+                    assertTrue(name in expected)
+                    received += name
+                    val properties = sent.getJSONObject("properties")
+                    assertEquals("vocabulary", properties.getString("feature"))
+                    assertEquals(setOf("app_version", "feature", "\$process_person_profile"), properties.keys().asSequence().toSet())
+                }
+            }
+            assertEquals(expected, received)
+            reports.setEnabled(false)
+            events.forEach(reports::capture)
+            reports.flush()
+            assertNull(server.takeRequest(1, TimeUnit.SECONDS))
+        } finally {
+            reports.stop()
+            server.close()
+        }
+    }
+
+    @Test fun crashesKeepTypesAndFramesWithoutMessagesOrFreeContext() {
+        val failure = IllegalStateException("private book title", IllegalArgumentException("https://secret/token"))
+        failure.stackTrace = arrayOf(StackTraceElement("com.chmouel.Reader", "open", "/private/book.epub", 42))
+        val raw = ReportingPayload.exception(failure).map { it + mapOf("value" to "secret", "context" to "private") }
+        val payload = ReportingPayload.properties(
+            "\$exception",
+            "1",
+            raw,
+            CrashContext(screen = "Library", heapUsedMb = 64, heapMaxMb = 256),
+        )!!.toString()
+        assertTrue(payload.contains("IllegalStateException"))
+        assertTrue(payload.contains("com.chmouel.Reader"))
+        assertTrue(payload.contains("lineno=42"))
+        assertTrue(payload.contains("screen=Library"))
+        assertTrue(payload.contains("heap_used_mb=64"))
+        assertTrue(payload.contains("heap_max_mb=256"))
+        listOf("secret", "private", "book.epub", "context=").forEach { assertFalse(payload.contains(it)) }
+        val unsafeScreen = ReportingPayload.properties(
+            "\$exception",
+            "1",
+            raw,
+            CrashContext(screen = "BookStats:https://secret/book.epub"),
+        )!!
+        assertFalse(unsafeScreen.containsKey("screen"))
+    }
+}

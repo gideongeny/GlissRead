@@ -1,0 +1,10 @@
+<resources>
+    <color name="paper">#FFFFFF</color>
+    <!-- NightSurface in ui/theme/Color.kt, so a dark launch opens on the
+         colour the app then draws. GlissRead Arctic Navy. -->
+    <color name="night">#070B14</color>
+
+    <!-- GlissRead launcher / splash field — Arctic Navy so the icon looks
+         great on both light and dark wallpapers without changing. -->
+    <color name="logo_field">#0D1B2A</color>
+</resources>
